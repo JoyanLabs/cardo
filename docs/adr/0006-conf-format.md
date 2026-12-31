@@ -42,6 +42,7 @@ Format rules, now normative:
 | START | command | yes* | foreground command; cardo owns the process |
 | COMPOSE_PROJECT | compose | yes* | project directory or -p name |
 | HEALTH | all | yes | HTTP URL polled 2xx |
+| HEALTH_MATCH | all | no | substring required in 2xx HEALTH response body to verify engine/model identity |
 | BUSY | all | no | `url#selector` count probe (ADR-0002) |
 | PROGRESS | all | no | `url#selector` loading progress (ADR-0005) |
 | DRAIN | all | no | stall-free drain timeout seconds (default 60) |

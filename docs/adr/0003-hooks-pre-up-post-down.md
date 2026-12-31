@@ -27,9 +27,10 @@ Execution points in the `up` sequence:
 
 1. drain (BUSY, ADR-0002)
 2. stop the resident engine
-3. **PRE_UP**
-4. start the new engine
-5. health (ADR-0005) — on failure: rollback (ADR-0004)
+3. occupancy guard (`HEALTH` must not already answer; refuses before running `PRE_UP` so side-effect hooks never fire against an occupied slot)
+4. **PRE_UP**
+5. start the new engine
+6. health + optional `HEALTH_MATCH` (ADR-0005, ADR-0006) — on failure: rollback (ADR-0004)
 
 `PRE_UP` runs after the resident engine is stopped (its memory is already
 back in the pool; page cache released before the new load maps it) and

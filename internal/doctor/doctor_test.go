@@ -775,3 +775,99 @@ func TestRenderSortsEngines(t *testing.T) {
 		t.Errorf("findings must be grouped by sorted engine name, got %v:\n%s", engines, allText(rep))
 	}
 }
+
+// TestDoctorStandbyAndDockerResidentAndHealthMatch verifies:
+//  1. inactive engines sharing a slot with a resident report standby rather than
+//     probing the resident's shared port with mismatched BUSY selectors;
+//  2. docker residents report container status instead of "pid 0";
+//  3. HEALTH_MATCH flags 2xx responses whose body does not match.
+func TestDoctorStandbyAndDockerResidentAndHealthMatch(t *testing.T) {
+	srv := jsonServer(t, map[string]string{
+		"/health": `{"status":"ok","model":"cyber-frost","live":{"connections":0}}`,
+	})
+	h := newHarness(t)
+	shim := h.file(h.tmp, "docker-ok", "#!/bin/sh\necho true\n")
+	if err := os.Chmod(shim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.conf("cyber.conf", dockerConf("cyber", srv.URL+"/health",
+		"HEALTH_MATCH=cyber-frost",
+		"BUSY="+srv.URL+"/health#$.live.connections",
+	))
+	h.conf("nemo.conf", commandConf("nemo", srv.URL+"/health",
+		"BUSY="+srv.URL+"/health#$.active_sessions",
+	))
+	h.state(`{"version":1,"slot":0,"active":"cyber","active_pid":0}`)
+
+	r := h.runner()
+	r.DockerBin = shim
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !rep.OK() {
+		t.Fatalf("want clean doctor pass, got:\n%s", allText(rep))
+	}
+	if !hasFinding(rep, LevelOK, "cyber: health 200; BUSY 0 in flight; resident container cyber-ctr running") {
+		t.Errorf("docker resident should report container running, not pid 0:\n%s", allText(rep))
+	}
+	if !hasFinding(rep, LevelOK, "nemo: standby (slot 0 held by cyber)") {
+		t.Errorf("inactive engine on shared slot should report standby:\n%s", allText(rep))
+	}
+
+	// Mismatched HEALTH_MATCH must produce a warning.
+	h2 := newHarness(t)
+	h2.conf("wrong.conf", commandConf("wrong", srv.URL+"/health", "HEALTH_MATCH=nemochonk"))
+	rep2 := h2.run(t)
+	if !hasFinding(rep2, LevelWarn, "body does not match HEALTH_MATCH") {
+		t.Errorf("want HEALTH_MATCH mismatch warning, got:\n%s", allText(rep2))
+	}
+}
+
+func TestDoctorStandbyDetectsUnexpectedlyRunningContainer(t *testing.T) {
+	srv := jsonServer(t, map[string]string{"/health": `{"status":"ok"}`})
+	h := newHarness(t)
+	shim := h.file(h.tmp, "docker-all-up", "#!/bin/sh\necho true\n")
+	if err := os.Chmod(shim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.conf("cyber.conf", dockerConf("cyber", srv.URL+"/health"))
+	h.conf("other.conf", dockerConf("other", srv.URL+"/health"))
+	h.state(`{"version":1,"slot":0,"active":"cyber","active_pid":0}`)
+
+	r := h.runner()
+	r.DockerBin = shim
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !hasFinding(rep, LevelWarn, "other: unexpectedly running while slot 0 is held by cyber") {
+		t.Errorf("standby split-brain container must produce a warning:\n%s", allText(rep))
+	}
+}
+
+func TestDoctorStandbyAllowsSharedContainerProfile(t *testing.T) {
+	srv := jsonServer(t, map[string]string{"/health": `{"status":"ok"}`})
+	h := newHarness(t)
+	shim := h.file(h.tmp, "docker-all-up", "#!/bin/sh\necho true\n")
+	if err := os.Chmod(shim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Two profiles sharing the exact same container name must not trigger split-brain.
+	h.conf("profile-a.conf", "NAME=profile-a\nTYPE=docker\nCONTAINER=shared-ctr\nHEALTH="+srv.URL+"/health\nDRAIN=0\nWAIT=5\nSLOT=0\n")
+	h.conf("profile-b.conf", "NAME=profile-b\nTYPE=docker\nCONTAINER=shared-ctr\nHEALTH="+srv.URL+"/health\nDRAIN=0\nWAIT=5\nSLOT=0\n")
+	h.state(`{"version":1,"slot":0,"active":"profile-a","active_pid":0}`)
+
+	r := h.runner()
+	r.DockerBin = shim
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !rep.OK() {
+		t.Fatalf("shared-container standby profile must be OK, got:\n%s", allText(rep))
+	}
+	if !hasFinding(rep, LevelOK, "profile-b: standby (slot 0 held by profile-a)") {
+		t.Errorf("want standby OK for shared-container profile:\n%s", allText(rep))
+	}
+}

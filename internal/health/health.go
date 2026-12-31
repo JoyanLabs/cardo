@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	neturl "net/url"
+	"strings"
 	"time"
 
 	"github.com/JoyanLabs/cardo/internal/probe"
@@ -77,6 +78,13 @@ func pollInterval(stall time.Duration) time.Duration {
 // ErrBroken (a short run of flaky verdicts is not). The last transport
 // failure is carried into both ErrStalled and ErrBroken.
 func Wait(ctx context.Context, healthURL string, progress *probe.Probe, alive func() (bool, error), stall time.Duration) error {
+	return WaitMatch(ctx, healthURL, "", progress, alive, stall)
+}
+
+// WaitMatch is Wait with an optional substring requirement on the 2xx HEALTH
+// response body (HEALTH_MATCH), preventing a shared-port mismatch from passing
+// readiness as the wrong model or engine.
+func WaitMatch(ctx context.Context, healthURL, healthMatch string, progress *probe.Probe, alive func() (bool, error), stall time.Duration) error {
 	deadline := time.Now().Add(stall)
 	cadence := pollInterval(stall)
 	portSeen := false
@@ -131,12 +139,19 @@ func Wait(ctx context.Context, healthURL string, progress *probe.Probe, alive fu
 		}
 
 		code, body, err := fetch(ctx, client, healthURL)
+		healthMismatch := false
 		if err != nil {
 			lastFetchErr = err
-		} else {
-			if code/100 == 2 {
+		} else if code/100 == 2 {
+			if healthMatch == "" || strings.Contains(string(body), healthMatch) {
 				return nil
 			}
+			// A 2xx whose body does not match HEALTH_MATCH is a wrong-model or
+			// shared-port mismatch: never reset the stall deadline on it or on
+			// any numeric progress from that foreign server.
+			healthMismatch = true
+			lastFetchErr = fmt.Errorf("HTTP %d from %s did not contain HEALTH_MATCH %q", code, healthURL, healthMatch)
+		} else {
 			// The endpoint answered: any *change* in the answer (a status it
 			// had not served before) is one progress event. An identical
 			// status served forever with no numeric progress is a stall —
@@ -155,7 +170,7 @@ func Wait(ctx context.Context, healthURL string, progress *probe.Probe, alive fu
 
 		// The optional PROGRESS probe carries the numeric load progress for
 		// engines whose HEALTH never exposes it.
-		if progress != nil {
+		if !healthMismatch && progress != nil {
 			ctxP, cancel := context.WithTimeout(ctx, 3*time.Second)
 			if pv, perr := progress.ProgressValue(ctxP); perr == nil && pv != nil {
 				if lastProgress == nil || *pv != *lastProgress {

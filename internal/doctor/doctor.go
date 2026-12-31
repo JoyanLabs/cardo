@@ -184,7 +184,11 @@ func (r *Runner) Run(ctx context.Context) (*Report, error) {
 		if !ok {
 			continue
 		}
-		r.checkEngine(ctx, rep, e, rec)
+		var activeSpec *config.Engine
+		if rec != nil && rec.Active != "" {
+			activeSpec, _ = scan.Registry.Get(rec.Active)
+		}
+		r.checkEngine(ctx, rep, e, rec, activeSpec)
 	}
 	r.checkRecord(rep, scan.Registry, rec, stateErr)
 
@@ -236,7 +240,28 @@ func skippedFinding(sk config.SkippedFile) (Finding, bool) {
 // checkEngine asks one engine its questions and writes its lines. An engine
 // with nothing wrong gets a single [ok] line carrying the live data, so the
 // operator sees what was looked at.
-func (r *Runner) checkEngine(ctx context.Context, rep *Report, e *config.Engine, rec *state.Record) {
+func (r *Runner) checkEngine(ctx context.Context, rep *Report, e *config.Engine, rec *state.Record, activeSpec *config.Engine) {
+	// When another engine is recorded resident on the same slot, probing this
+	// standby engine's shared HEALTH/BUSY URL would hit the active engine's
+	// server and produce false OKs or mismatched-selector warnings.
+	if rec != nil && rec.Active != "" && rec.Active != e.Name && rec.Slot == e.Slot {
+		// Skip HTTP probes against the shared slot port, but still verify
+		// container/compose standby engines are not unexpectedly running
+		// (split-brain detection).
+		sharesContainer := activeSpec != nil &&
+			((e.Type == config.TypeDocker && activeSpec.Type == config.TypeDocker && e.Container == activeSpec.Container) ||
+				(e.Type == config.TypeCompose && activeSpec.Type == config.TypeCompose && e.ComposeProject == activeSpec.ComposeProject))
+		if !sharesContainer && (e.Type == config.TypeDocker || e.Type == config.TypeCompose) {
+			if drv, err := r.driver(e); err == nil {
+				if alive, aerr := drv.Alive(ctx, engine.Running{Container: e.Container}); aerr == nil && alive {
+					rep.add(LevelWarn, e.Name, fmt.Sprintf("unexpectedly running while slot %d is held by %s", e.Slot, rec.Active))
+					return
+				}
+			}
+		}
+		rep.add(LevelOK, e.Name, fmt.Sprintf("standby (slot %d held by %s)", e.Slot, rec.Active))
+		return
+	}
 	var shown []string
 	var findings []Finding
 
@@ -314,8 +339,11 @@ func (r *Runner) checkHealth(ctx context.Context, e *config.Engine) (string, *Fi
 		return warn("health not reachable: %v", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHealthBodyBytes))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHealthBodyBytes))
 	if resp.StatusCode/100 == 2 {
+		if e.HealthMatch != "" && !strings.Contains(string(body), e.HealthMatch) {
+			return warn("health answers %d but body does not match HEALTH_MATCH %q", resp.StatusCode, e.HealthMatch)
+		}
 		return fmt.Sprintf("health %d", resp.StatusCode), nil
 	}
 	return warn("health answers but not healthy: HTTP %d from %s", resp.StatusCode, e.Health)
@@ -390,8 +418,17 @@ func (r *Runner) checkResident(ctx context.Context, e *config.Engine, rec *state
 			Message: fmt.Sprintf("cannot verify (driver error: %v)", err)}}
 	}
 	if !alive {
+		var detail string
+		switch e.Type {
+		case config.TypeDocker:
+			detail = fmt.Sprintf("container %s is not running", e.Container)
+		case config.TypeCompose:
+			detail = fmt.Sprintf("compose project %s is not running", e.ComposeProject)
+		default:
+			detail = fmt.Sprintf("the record claims pid %d", rec.ActivePID)
+		}
 		return "", []Finding{{Level: LevelWarn, Subject: e.Name,
-			Message: fmt.Sprintf("recorded resident but not running: the record claims pid %d; if the engine is really gone, `cardo down --forget` clears the record", rec.ActivePID)}}
+			Message: fmt.Sprintf("recorded resident but not running: %s; if the engine is really gone, `cardo down --forget` clears the record", detail)}}
 	}
 	// The pid exists, which for TYPE=command is not yet the same as "this
 	// engine is up". ADR-0004 makes `cardo down` refuse to signal a recorded
@@ -403,7 +440,14 @@ func (r *Runner) checkResident(ctx context.Context, e *config.Engine, rec *state
 		return "", []Finding{{Level: LevelWarn, Subject: e.Name,
 			Message: fmt.Sprintf("cannot verify ownership: pid %d is alive but is not provably the process this engine's START started; if the record diverged, `cardo down --forget` clears it", rec.ActivePID)}}
 	}
-	return fmt.Sprintf("resident pid %d alive", rec.ActivePID), nil
+	switch e.Type {
+	case config.TypeDocker:
+		return fmt.Sprintf("resident container %s running", e.Container), nil
+	case config.TypeCompose:
+		return fmt.Sprintf("resident compose %s running", e.ComposeProject), nil
+	default:
+		return fmt.Sprintf("resident pid %d alive", rec.ActivePID), nil
+	}
 }
 
 // loadState reads the record once. An unreadable record is a finding in its
