@@ -1796,3 +1796,21 @@ func TestHealthWaitAbortsOnLivenessError(t *testing.T) {
 		t.Fatalf("want liveness-unknown abort, got %v", err)
 	}
 }
+
+// TestUpRefusesOccupiedSlotBeforePreUp verifies that an untracked occupant on
+// the target HEALTH endpoint aborts the swap before PRE_UP runs, so hooks with
+// side effects (drop_caches, sidecar restarts) never execute on an occupied slot.
+func TestUpRefusesOccupiedSlotBeforePreUp(t *testing.T) {
+	marker := t.TempDir() + "/preup-ran"
+	cold := conf(t, "cold", "PRE_UP=touch "+marker)
+	h := newHarness(t, cold)
+	h.engines["cold"].spec.Health = h.healthServer(func() int { return http.StatusOK })
+
+	err := h.sw.Up(context.Background(), "cold")
+	if !errors.Is(err, ErrSlotOccupied) {
+		t.Fatalf("want ErrSlotOccupied, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatalf("PRE_UP ran even though the slot was already occupied")
+	}
+}

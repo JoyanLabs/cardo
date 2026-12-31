@@ -493,3 +493,24 @@ func TestDeadVerdictRulesAreTheDocumentedOnes(t *testing.T) {
 		t.Errorf("DeadWindow = %v, want at least 5s of dead verdicts before ErrBroken", DeadWindow)
 	}
 }
+
+func TestWaitMatchDoesNotExtendDeadlineOnWrong200(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, `{"status":"ok","model":"wrong","progress":%d}`, n)
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	err := WaitMatch(context.Background(), srv.URL, "expected-model", nil, func() (bool, error) { return true, nil }, 150*time.Millisecond)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrStalled) {
+		t.Fatalf("want ErrStalled on mismatched 200, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("WaitMatch extended deadline on wrong 200 (elapsed %v)", elapsed)
+	}
+}

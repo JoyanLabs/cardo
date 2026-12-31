@@ -203,28 +203,10 @@ func (s *Swapper) Up(ctx context.Context, name string) error {
 		return err
 	}
 
-	// PRE_UP of the target runs before anything of the target exists: a
-	// failure here restores the previous engine (which is already stopped,
-	// so only its start is needed).
-	if target.PreUp != "" {
-		s.printf("running PRE_UP for %s", target.Name)
-		if err := runHook(ctx, target.PreUp); err != nil {
-			return s.failUp(ctx, rec, previous, target, nil, engine.Running{}, fmt.Errorf("PRE_UP: %w", err))
-		}
-	}
-
-	// Divergence guard (examples/README lesson): if something already answers
-	// the target's HEALTH, an untracked engine holds the slot and starting the
-	// target on top of it would double-book the GPU (ADR-0001). PRE_UP has
-	// already had its chance to free the endpoint. Nothing of the target has
-	// started, so refusing costs nothing, and `previous` still names the
-	// engine this swap stopped.
-	//
-	// The refusal happens after the resident was retired, so it must leave the
-	// swap where it started: rolling back restores the engine this swap stopped
-	// and records it resident again, instead of leaving it stopped behind an
-	// empty record. The typed refusal is what the operator acts on, so it is
-	// what is returned.
+	// Divergence guard (examples/README lesson): verify the target's HEALTH
+	// endpoint is actually free BEFORE running PRE_UP so side-effect hooks
+	// (drop_caches, sidecar restarts) never fire against a live untracked
+	// occupant on the slot (ADR-0001).
 	remedy := occupiedEmptyRemedy
 	if previous != "" {
 		remedy = occupiedRestoredRemedy
@@ -236,6 +218,16 @@ func (s *Swapper) Up(ctx context.Context, name string) error {
 		// Both identities survive: it is a failed swap, and the thing the
 		// operator acts on is the occupied slot.
 		return fmt.Errorf("%w: %w", ErrSwapFailed, err)
+	}
+
+	// PRE_UP of the target runs only once the slot is verified free: a
+	// failure here restores the previous engine (which is already stopped,
+	// so only its start is needed).
+	if target.PreUp != "" {
+		s.printf("running PRE_UP for %s", target.Name)
+		if err := runHook(ctx, target.PreUp); err != nil {
+			return s.failUp(ctx, rec, previous, target, nil, engine.Running{}, fmt.Errorf("PRE_UP: %w", err))
+		}
 	}
 
 	s.printf("starting %s", target.Name)
@@ -280,7 +272,7 @@ func (s *Swapper) Up(ctx context.Context, name string) error {
 		return s.failUp(ctx, rec, previous, target, drv, running, fmt.Errorf("liveness: %w", err))
 	}
 	liveness := func() (bool, error) { ans := s.alive(ctx, target, running); return ans.running, ans.err }
-	err = health.Wait(ctx, target.Health, progressProbe(target), liveness,
+	err = health.WaitMatch(ctx, target.Health, target.HealthMatch, progressProbe(target), liveness,
 		time.Duration(target.Wait)*time.Second)
 	if err != nil {
 		if errors.Is(err, health.ErrLivenessUnknownWrap) {
@@ -534,7 +526,7 @@ func (s *Swapper) bringUp(ctx context.Context, name string) (engine.Running, err
 		return engine.Running{}, err
 	}
 	liveness := func() (bool, error) { ans := s.alive(ctx, spec, running); return ans.running, ans.err }
-	if err := health.Wait(ctx, spec.Health, progressProbe(spec), liveness,
+	if err := health.WaitMatch(ctx, spec.Health, spec.HealthMatch, progressProbe(spec), liveness,
 		time.Duration(spec.Wait)*time.Second); err != nil {
 		if errors.Is(err, health.ErrLivenessUnknownWrap) {
 			return running, fmt.Errorf("%w: %v", ErrLivenessUnknown, err)

@@ -86,6 +86,7 @@ type Engine struct {
 	ComposeProject string
 	Start          string
 	Health         string
+	HealthMatch    string
 	Busy           *Probe
 	Progress       *Probe
 	Drain          int
@@ -111,7 +112,7 @@ const (
 var knownKeys = map[string]bool{
 	"NAME": true, "DESCRIPTION": true, "TYPE": true,
 	"CONTAINER": true, "COMPOSE_PROJECT": true, "START": true,
-	"HEALTH": true, "BUSY": true, "PROGRESS": true,
+	"HEALTH": true, "HEALTH_MATCH": true, "BUSY": true, "PROGRESS": true,
 	"DRAIN": true, "WAIT": true, "SLOT": true,
 	"PRE_UP": true, "POST_DOWN": true,
 }
@@ -170,6 +171,7 @@ func Parse(r io.Reader, file string) (*Engine, error) {
 	e.ComposeProject = get("COMPOSE_PROJECT")
 	e.Start = get("START")
 	e.Health = get("HEALTH")
+	e.HealthMatch = get("HEALTH_MATCH")
 	e.PreUp = get("PRE_UP")
 	e.PostDown = get("POST_DOWN")
 	if v, ok := kv["DRAIN"]; ok {
